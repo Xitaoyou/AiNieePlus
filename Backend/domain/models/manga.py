@@ -120,6 +120,7 @@ class Region(MangaModel):
     source_locked: bool = False
     target_locked: bool = False
     geometry_locked: bool = False
+    orientation_locked: bool = False
     order: int = Field(default=0, ge=0)
     panel_id: str | None = None
     confidence: float | None = Field(default=None, ge=0, le=1)
@@ -174,6 +175,7 @@ class MangaSettings(MangaModel):
     provider_id: str | None = None
     right_to_left: bool = True
     detect_panels: bool = True
+    auto_orientation: bool = True
     # 与默认检测器 manga-panel 的建议阈值一致；打开旧工程时沿用已存的值。
     confidence: float = Field(default=0.25, ge=0.05, le=1)
     removal: Literal["precise", "fill", "none"] = "fill"

@@ -161,14 +161,166 @@ class MangaService:
             y = min(box["rect"][1] for box in members)
             right = max(box["rect"][0] + box["rect"][2] for box in members)
             bottom = max(box["rect"][1] + box["rect"][3] for box in members)
-            merged.append(
-                {
-                    "rect": [x, y, right - x, bottom - y],
-                    "score": max(box["score"] for box in members),
-                    "class_id": 1,
-                }
-            )
+            vert = sum(1 for box in members if box["rect"][3] >= box["rect"][2] * 1.1)
+            horiz = sum(1 for box in members if box["rect"][2] >= box["rect"][3] * 1.1)
+            item = {
+                "rect": [x, y, right - x, bottom - y],
+                "score": max(box["score"] for box in members),
+                "class_id": 1,
+            }
+            if vert > horiz:
+                item["orientation"] = "vertical"
+            elif horiz > vert:
+                item["orientation"] = "horizontal"
+            merged.append(item)
         return merged
+
+    @staticmethod
+    def _projection_runs(profile, min_len=2):
+        """Count distinct ink runs separated by low-density gaps."""
+        peak = float(profile.max()) if profile.size else 0.0
+        if peak <= 0:
+            return 0, 0.0
+        active = profile > max(1.0, peak * 0.08)
+        runs = 0
+        in_run = False
+        run_len = 0
+        for flag in active:
+            if flag:
+                run_len += 1
+                if not in_run and run_len >= min_len:
+                    runs += 1
+                    in_run = True
+            else:
+                in_run = False
+                run_len = 0
+        gap_ratio = float((~active).mean())
+        return runs, gap_ratio
+
+    @classmethod
+    def infer_region_vertical(
+        cls,
+        source_image,
+        rect,
+        source_language="ja",
+        *,
+        hint=None,
+        default_vertical=False,
+    ):
+        """Three-layer orientation detection: detector line hint -> image projection/glyph layout -> aspect ratio."""
+        lang = (source_language or "").lower()
+        if not lang.startswith(("ja", "zh", "auto")):
+            return bool(default_vertical)
+        if hint == "vertical":
+            return True
+        if hint == "horizontal":
+            return False
+
+        x, y, w, h = (float(v) for v in rect[:4])
+        if h >= w * 1.6:
+            return True
+        if w >= h * 1.6:
+            return False
+        if source_image is not None and min(w, h) >= 8:
+            try:
+                import cv2
+                import numpy as np
+
+                iw, ih = source_image.size
+                x0 = max(0, int(x))
+                y0 = max(0, int(y))
+                x1 = min(iw, int(round(x + w)))
+                y1 = min(ih, int(round(y + h)))
+                if x1 - x0 >= 8 and y1 - y0 >= 8:
+                    crop = np.asarray(source_image.crop((x0, y0, x1, y1)).convert("L"))
+                    ch, cw = crop.shape[:2]
+                    border = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]])
+                    inverted = float(np.median(border)) > 127.0
+                    _, binary = cv2.threshold(
+                        crop,
+                        0,
+                        255,
+                        (cv2.THRESH_BINARY_INV if inverted else cv2.THRESH_BINARY)
+                        | cv2.THRESH_OTSU,
+                    )
+                    count, labels, stats, centroids = cv2.connectedComponentsWithStats(binary)
+                    clean = np.zeros_like(binary)
+                    glyph_boxes = []
+                    for idx in range(1, count):
+                        gx, gy, gw, gh, area = stats[idx]
+                        if area < 4 or area > crop.size * 0.35:
+                            continue
+                        if (gw > cw * 0.9 and gh < 4) or (gh > ch * 0.9 and gw < 4):
+                            continue
+                        touches_edge = gx == 0 or gy == 0 or gx + gw >= cw or gy + gh >= ch
+                        if touches_edge and (gw > cw * 0.85 or gh > ch * 0.85):
+                            continue
+                        clean[labels == idx] = 255
+                        glyph_boxes.append((float(centroids[idx][0]), float(centroids[idx][1]), float(gw), float(gh), float(area)))
+
+                    if clean.any():
+                        v_runs, v_gap = cls._projection_runs((clean > 0).sum(axis=0))
+                        h_runs, h_gap = cls._projection_runs((clean > 0).sum(axis=1))
+                        if v_runs >= 2 and h_runs <= 1:
+                            return True
+                        if h_runs >= 2 and v_runs <= 1:
+                            return False
+
+                        v_pairs, h_pairs = 0, 0
+                        if len(glyph_boxes) >= 2:
+                            areas = sorted(g[4] for g in glyph_boxes)
+                            min_area = areas[len(areas) // 2] * 0.20
+                            major = [g for g in glyph_boxes if g[4] >= min_area]
+                            for idx in range(len(major)):
+                                cx0, cy0, gw0, gh0, _ = major[idx]
+                                best = None
+                                best_d2 = float("inf")
+                                for jdx in range(len(major)):
+                                    if idx == jdx:
+                                        continue
+                                    cx1, cy1, gw1, gh1, _ = major[jdx]
+                                    dx, dy = abs(cx1 - cx0), abs(cy1 - cy0)
+                                    d2 = dx * dx + dy * dy
+                                    if d2 < best_d2:
+                                        best_d2 = d2
+                                        best = (dx, dy, max(gw0, gw1), max(gh0, gh1))
+                                if best is not None:
+                                    dx, dy, mw, mh = best
+                                    if dx <= mw * 0.75 and dy > dx * 1.35:
+                                        v_pairs += 1
+                                    elif dy <= mh * 0.75 and dx > dy * 1.35:
+                                        h_pairs += 1
+
+                        if v_runs >= 2 and h_runs >= 2:
+                            v_score = (v_gap * 2.0) + (0.25 if v_pairs > h_pairs else 0.0)
+                            h_score = (h_gap * 2.0) + (0.25 if h_pairs > v_pairs else 0.0)
+                            if abs(v_score - h_score) >= 0.08:
+                                return v_score > h_score
+                        if v_pairs > h_pairs:
+                            return True
+                        if h_pairs > v_pairs:
+                            return False
+            except Exception:
+                pass
+
+        if h >= w * 1.35:
+            return True
+        if w >= h * 1.35:
+            return False
+        return bool(default_vertical)
+
+    @staticmethod
+    def widen_narrow_layout_rect(rect, vertical, page_width, page_height):
+        """Widen extreme 1-column/1-row boxes so autofit does not shrink text to 6-10px."""
+        if vertical and rect.width < 32 and page_width >= 32:
+            new_w = min(float(page_width), max(rect.width * 1.5, 32.0))
+            new_x = max(0.0, min(float(page_width) - new_w, rect.x - (new_w - rect.width) / 2))
+            return Rect(x=new_x, y=rect.y, width=new_w, height=rect.height, rotation=rect.rotation)
+        if not vertical and rect.height < 32 and page_height >= 32:
+            new_h = min(float(page_height), max(rect.height * 1.5, 32.0))
+            new_y = max(0.0, min(float(page_height) - new_h, rect.y - (new_h - rect.height) / 2))
+            return Rect(x=rect.x, y=new_y, width=rect.width, height=new_h, rotation=rect.rotation)
+        return rect.model_copy()
 
     def detect_text_bubbles(self, context, source, confidence):
         """取整框（已聚合）的文字框，而不是逐列小框。"""
@@ -611,63 +763,65 @@ class MangaService:
                             else []
                         )
                         regions = []
-                        for detected in results:
-                            if detected["class_id"] != 1:
-                                continue
-                            x, y, w, h = detected["rect"]
-                            x, y = max(0, x), max(0, y)
-                            w, h = min(w, page.width - x), min(h, page.height - y)
-                            if min(w, h) <= 0:
-                                continue
-                            rect = Rect(x=x, y=y, width=w, height=h)
-                            layout_rect = rect.model_copy()
-                            style = (
-                                page.default_style
-                                or document.settings.default_style
-                            ).model_copy(deep=True)
-                            if (
-                                page.default_style is None
-                                and not document.settings.default_style.vertical
-                                and document.settings.source_language.lower().startswith(
-                                    ("ja", "zh")
+                        page_image = None
+                        if document.settings.auto_orientation and page.default_style is None:
+                            try:
+                                from PIL import Image
+
+                                page_image = Image.open(source)
+                            except OSError:
+                                page_image = None
+                        try:
+                            for detected in results:
+                                if detected["class_id"] != 1:
+                                    continue
+                                x, y, w, h = detected["rect"]
+                                x, y = max(0, x), max(0, y)
+                                w, h = min(w, page.width - x), min(h, page.height - y)
+                                if min(w, h) <= 0:
+                                    continue
+                                rect = Rect(x=x, y=y, width=w, height=h)
+                                style = (
+                                    page.default_style
+                                    or document.settings.default_style
+                                ).model_copy(deep=True)
+                                if (
+                                    document.settings.auto_orientation
+                                    and page.default_style is None
+                                ):
+                                    style.vertical = self.infer_region_vertical(
+                                        page_image,
+                                        [x, y, w, h],
+                                        document.settings.source_language,
+                                        hint=detected.get("orientation"),
+                                        default_vertical=style.vertical,
+                                    )
+                                layout_rect = self.widen_narrow_layout_rect(
+                                    rect, style.vertical, page.width, page.height
                                 )
-                                and h >= w * 1.35
-                            ):
-                                style.vertical = True
-                            # 极窄的单行/单列气泡（如「哇—」「诶？」），检测框往往紧贴笔画，
-                            # 适当放宽排版框（不动取字框与去字框），避免自动字号被压到 6~10px。
-                            if style.vertical and w < 32 and page.width >= 32:
-                                new_w = min(float(page.width), max(w * 1.5, 32.0))
-                                new_x = max(0.0, min(float(page.width) - new_w, x - (new_w - w) / 2))
-                                layout_rect = Rect(
-                                    x=new_x, y=y, width=new_w, height=h
+                                region = Region(
+                                    ocr_rect=rect.model_copy(),
+                                    erase_rect=rect.model_copy(),
+                                    layout_rect=layout_rect,
+                                    confidence=detected["score"],
+                                    removal=document.settings.removal,
+                                    style=style,
                                 )
-                            elif not style.vertical and h < 32 and page.height >= 32:
-                                new_h = min(float(page.height), max(h * 1.5, 32.0))
-                                new_y = max(0.0, min(float(page.height) - new_h, y - (new_h - h) / 2))
-                                layout_rect = Rect(
-                                    x=x, y=new_y, width=w, height=new_h
-                                )
-                            region = Region(
-                                ocr_rect=rect.model_copy(),
-                                erase_rect=rect.model_copy(),
-                                layout_rect=layout_rect,
-                                confidence=detected["score"],
-                                removal=document.settings.removal,
-                                style=style,
-                            )
-                            candidates = [
-                                p
-                                for p in page.panels
-                                if p.rect[0] <= x + w / 2 <= p.rect[0] + p.rect[2]
-                                and p.rect[1] <= y + h / 2 <= p.rect[1] + p.rect[3]
-                            ]
-                            if candidates:
-                                region.panel_id = min(
-                                    candidates,
-                                    key=lambda p: p.rect[2] * p.rect[3],
-                                ).id
-                            regions.append(region)
+                                candidates = [
+                                    p
+                                    for p in page.panels
+                                    if p.rect[0] <= x + w / 2 <= p.rect[0] + p.rect[2]
+                                    and p.rect[1] <= y + h / 2 <= p.rect[1] + p.rect[3]
+                                ]
+                                if candidates:
+                                    region.panel_id = min(
+                                        candidates,
+                                        key=lambda p: p.rect[2] * p.rect[3],
+                                    ).id
+                                regions.append(region)
+                        finally:
+                            if page_image is not None:
+                                page_image.close()
                         panel_order = {
                             p.id: i
                             for i, p in enumerate(
@@ -751,78 +905,125 @@ class MangaService:
                                     "total": len(pages),
                                 }
                             )
-                        for r_index, region in enumerate(pending_regions):
-                            self.cancelled(context)
-                            r = region.ocr_rect
-                            before = region.model_copy(deep=True)
-                            text = self.compute(
-                                context,
-                                operation="ocr",
-                                image_path=str(source),
-                                folder=folder,
-                                model_id=engine_id,
-                                backend=backend,
-                                api_config=api_config,
-                                rect=[r.x, r.y, r.width, r.height],
+                        ocr_page_image = None
+                        if (
+                            pending_regions
+                            and document.settings.auto_orientation
+                            and page.default_style is None
+                            and any(
+                                not r.orientation_locked and not r.source.strip()
+                                for r in pending_regions
                             )
-                            with self.store.lock:
-                                current = self.store.load(workspace_id)
-                                live_page = next(
-                                    (p for p in current.pages if p.id == page_id), None
+                        ):
+                            try:
+                                from PIL import Image
+
+                                ocr_page_image = Image.open(source)
+                            except OSError:
+                                ocr_page_image = None
+                        try:
+                            for r_index, region in enumerate(pending_regions):
+                                self.cancelled(context)
+                                r = region.ocr_rect
+                                before = region.model_copy(deep=True)
+                                text = self.compute(
+                                    context,
+                                    operation="ocr",
+                                    image_path=str(source),
+                                    folder=folder,
+                                    model_id=engine_id,
+                                    backend=backend,
+                                    api_config=api_config,
+                                    rect=[r.x, r.y, r.width, r.height],
                                 )
-                                live = (
-                                    next(
-                                        (
-                                            r
-                                            for r in live_page.regions
-                                            if r.id == before.id
-                                        ),
-                                        None,
+                                with self.store.lock:
+                                    current = self.store.load(workspace_id)
+                                    live_page = next(
+                                        (p for p in current.pages if p.id == page_id), None
                                     )
-                                    if live_page
-                                    else None
-                                )
-                                if (
-                                    live
-                                    and not live.source_locked
-                                    and live.source == before.source
-                                    and live.ocr_rect == before.ocr_rect
-                                ):
-                                    live.source = text
-                                    live.translation_cache = {}
-                                    live.translation_provider = ""
-                                    live.warnings = (
-                                        []
-                                        if text.strip()
-                                        else ["OCR 未识别出文字，请检查或重画区域"]
+                                    live = (
+                                        next(
+                                            (
+                                                r
+                                                for r in live_page.regions
+                                                if r.id == before.id
+                                            ),
+                                            None,
+                                        )
+                                        if live_page
+                                        else None
                                     )
-                                    current = self.store.save(current, current.revision)
-                                document = current
-                                revision = current.revision
-                                page = next(
-                                    (p for p in current.pages if p.id == page_id), None
-                                )
-                                if page is None:
-                                    raise PipelineError(
-                                        "MANGA_CHANGED", "处理期间页面已删除", 409
+                                    if (
+                                        live
+                                        and not live.source_locked
+                                        and live.source == before.source
+                                        and live.ocr_rect == before.ocr_rect
+                                    ):
+                                        live.source = text
+                                        live.translation_cache = {}
+                                        live.translation_provider = ""
+                                        live.warnings = (
+                                            []
+                                            if text.strip()
+                                            else ["OCR 未识别出文字，请检查或重画区域"]
+                                        )
+                                        if (
+                                            ocr_page_image is not None
+                                            and current.settings.auto_orientation
+                                            and live_page.default_style is None
+                                            and not live.orientation_locked
+                                            and not before.source.strip()
+                                        ):
+                                            inferred = self.infer_region_vertical(
+                                                ocr_page_image,
+                                                [
+                                                    live.ocr_rect.x,
+                                                    live.ocr_rect.y,
+                                                    live.ocr_rect.width,
+                                                    live.ocr_rect.height,
+                                                ],
+                                                current.settings.source_language,
+                                                default_vertical=live.style.vertical,
+                                            )
+                                            if inferred != live.style.vertical:
+                                                live.style.vertical = inferred
+                                                if live.layout_rect == live.ocr_rect:
+                                                    live.layout_rect = self.widen_narrow_layout_rect(
+                                                        live.ocr_rect,
+                                                        inferred,
+                                                        live_page.width,
+                                                        live_page.height,
+                                                    )
+                                        current = self.store.save(current, current.revision)
+                                    document = current
+                                    revision = current.revision
+                                    page = next(
+                                        (p for p in current.pages if p.id == page_id), None
                                     )
-                            if context.on_progress:
-                                context.on_progress(
-                                    {
-                                        "stage": "ocr",
-                                        "phase": "running",
-                                        "model": engine_id,
-                                        "page_id": page_id,
-                                        "page_index": index + 1,
-                                        "page_name": page.name,
-                                        "region_id": before.id,
-                                        "region_index": r_index + 1,
-                                        "region_total": len(pending_regions),
-                                        "empty": not text.strip(),
-                                        "current": index + 1,
-                                        "total": len(pages),
-                                    }
-                                )
+                                    if page is None:
+                                        raise PipelineError(
+                                            "MANGA_CHANGED", "处理期间页面已删除", 409
+                                        )
+                                if context.on_progress:
+                                    context.on_progress(
+                                        {
+                                            "stage": "ocr",
+                                            "phase": "running",
+                                            "model": engine_id,
+                                            "page_id": page_id,
+                                            "page_index": index + 1,
+                                            "page_name": page.name,
+                                            "region_id": before.id,
+                                            "region_index": r_index + 1,
+                                            "region_total": len(pending_regions),
+                                            "empty": not text.strip(),
+                                            "current": index + 1,
+                                            "total": len(pages),
+                                        }
+                                    )
+                        finally:
+                            if ocr_page_image is not None:
+                                ocr_page_image.close()
                     else:
                         self.render(
                             document,

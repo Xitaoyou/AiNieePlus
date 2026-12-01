@@ -904,3 +904,67 @@ def test_manga_panel_never_merges_two_separate_bubbles_via_fallback(
         doc.id, "detect", page_ids=[doc.pages[0].id], options={"replace_regions": True}
     )
     assert len(res["workspace"]["pages"][0]["regions"]) == 2
+
+
+def test_auto_orientation_detects_square_and_manual_ocr_regions(workspace, monkeypatch):
+    store, doc = workspace
+    # Draw synthetic vertical columns in a square (120x120) box and horizontal rows in another (120x120) box
+    img = Image.new("RGB", (260, 140), "white")
+    draw = ImageDraw.Draw(img)
+    # Left square (10,10,110,110): 3 vertical columns with clear vertical gaps
+    for cx in (22, 55, 88):
+        for cy in range(20, 100, 18):
+            draw.rectangle([cx, cy, cx + 14, cy + 14], fill="black")
+    # Right square (135,10,110,110): 3 horizontal rows with clear horizontal gaps
+    for ry in (22, 55, 88):
+        for rx in range(145, 225, 18):
+            draw.rectangle([rx, ry, rx + 14, ry + 14], fill="black")
+
+    assert MangaService.infer_region_vertical(img, [10, 10, 110, 110], "ja") is True
+    assert MangaService.infer_region_vertical(img, [135, 10, 110, 110], "ja", default_vertical=True) is False
+
+    # Line-level merge_into_bubbles provides orientation hint
+    v_merged = MangaService.merge_into_bubbles([
+        {"class_id": 1, "score": 0.9, "rect": [10, 10, 20, 90]},
+        {"class_id": 1, "score": 0.9, "rect": [36, 15, 20, 80]},
+    ])
+    assert v_merged[0].get("orientation") == "vertical"
+    h_merged = MangaService.merge_into_bubbles([
+        {"class_id": 1, "score": 0.9, "rect": [10, 10, 90, 20]},
+        {"class_id": 1, "score": 0.9, "rect": [12, 34, 85, 20]},
+    ])
+    assert h_merged[0].get("orientation") == "horizontal"
+
+    # Manual box OCR auto-detects orientation unless orientation_locked=True
+    img_ocr = img.resize((doc.pages[0].width, doc.pages[0].height))
+    # Draw crisp vertical columns inside (10,10,110,110) on the exact page size
+    img_ocr = Image.new("RGB", (doc.pages[0].width, doc.pages[0].height), "white")
+    draw_ocr = ImageDraw.Draw(img_ocr)
+    for cx in (22, 55, 88):
+        for cy in range(20, 100, 18):
+            draw_ocr.rectangle([cx, cy, cx + 14, cy + 14], fill="black")
+    page_path = store.directory(doc.id) / doc.pages[0].source
+    img_ocr.save(page_path)
+    doc.pages[0].regions = [
+        Region(
+            ocr_rect=Rect(x=10, y=10, width=110, height=110),
+            erase_rect=Rect(x=10, y=10, width=110, height=110),
+            layout_rect=Rect(x=10, y=10, width=110, height=110),
+            source="",
+            orientation_locked=False,
+        ),
+        Region(
+            ocr_rect=Rect(x=10, y=10, width=110, height=110),
+            erase_rect=Rect(x=10, y=10, width=110, height=110),
+            layout_rect=Rect(x=10, y=10, width=110, height=110),
+            source="",
+            orientation_locked=True,
+        ),
+    ]
+    doc = store.save(doc, doc.revision)
+    service = StubService(store, StubModels())
+    monkeypatch.setattr(service, "compute", lambda *a, **kw: "テスト")
+    res = service.run(doc.id, "ocr", page_ids=[doc.pages[0].id])
+    regions = res["workspace"]["pages"][0]["regions"]
+    assert regions[0]["style"]["vertical"] is True
+    assert regions[1]["style"]["vertical"] is False

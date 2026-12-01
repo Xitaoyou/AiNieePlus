@@ -1893,6 +1893,14 @@ class MangaPage(QWidget):
         self.rtl = QCheckBox("从右向左阅读")
         self.rtl.setChecked(True)
         self.rtl.toggled.connect(lambda v: self.set_setting("right_to_left", v))
+        self.auto_orientation = QCheckBox("自动识别横竖排")
+        self.auto_orientation.setChecked(True)
+        self.auto_orientation.setToolTip(
+            "按框内文字排列自动设置横排或竖排（手动点击横/竖按钮后不再覆盖）"
+        )
+        self.auto_orientation.toggled.connect(
+            lambda v: self.set_setting("auto_orientation", v)
+        )
         self.auto_recognize = QCheckBox("导入后自动检测与 OCR")
         self.auto_recognize.setChecked(False)
         self.auto_recognize.toggled.connect(
@@ -3338,6 +3346,8 @@ class MangaPage(QWidget):
             for region in self.page()["regions"]:
                 if region["id"] in ids:
                     region["style"][key] = value
+                    if key == "vertical":
+                        region["orientation_locked"] = True
 
         self.edit("批量修改排版", action)
 
@@ -3905,6 +3915,7 @@ class MangaPage(QWidget):
             form.addRow("检测阈值", self.confidence)
             form.addRow(self.panels)
             form.addRow(self.rtl)
+            form.addRow(self.auto_orientation)
             form.addRow(self.auto_recognize)
             form.addRow("翻译接口", self.provider)
             layout.addLayout(form)
@@ -4134,6 +4145,7 @@ class MangaPage(QWidget):
             combo.setCurrentIndex(max(0, index))
         self.confidence.setValue(s["confidence"])
         self.rtl.setChecked(s["right_to_left"])
+        self.auto_orientation.setChecked(s.get("auto_orientation", True))
         self.auto_recognize.setChecked(s["auto_recognize"])
         if s["provider_id"] and self.provider.findData(s["provider_id"]) < 0:
             self.provider.addItem(s["provider_id"], s["provider_id"])
@@ -4816,6 +4828,8 @@ class MangaPage(QWidget):
                 self.region()["style"][key] = value
                 if key == "size":
                     self.region()["style"]["autofit"] = False
+                elif key == "vertical":
+                    self.region()["orientation_locked"] = True
 
             self.edit("修改排版", action)
 
@@ -4850,6 +4864,7 @@ class MangaPage(QWidget):
             "source_locked": False,
             "target_locked": False,
             "geometry_locked": False,
+            "orientation_locked": False,
             "order": len(self.page()["regions"]),
             "panel_id": None,
             "confidence": None,
@@ -5252,6 +5267,7 @@ class MangaPage(QWidget):
                 "confidence": self.confidence.value(),
                 "right_to_left": self.rtl.isChecked(),
                 "detect_panels": self.panels.isChecked(),
+                "auto_orientation": self.auto_orientation.isChecked(),
                 "auto_recognize": self.auto_recognize.isChecked(),
             }
         )
