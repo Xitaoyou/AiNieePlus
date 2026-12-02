@@ -42,10 +42,10 @@ def resolve_font(value=""):
         return value
     fonts = font_files()
     for name in (
-        "NotoSansCJKjp-Regular.otf",
         "NotoSansCJK-Regular.ttc",
         "msyh.ttc",
         "PingFang.ttc",
+        "NotoSansCJKjp-Regular.otf",
         "DejaVuSans.ttf",
     ):
         found = next((p for p in fonts if Path(p).name == name), None)

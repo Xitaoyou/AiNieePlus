@@ -117,3 +117,44 @@ def test_narrow_tall_bubble_stays_readable():
         _, info = render_text(r.model_dump())
         assert info["font_size"] >= 16, (text, info)
         assert not info["overflow"]
+
+
+def test_autofit_ignores_kinsoku_non_monotonic_trap():
+    r = Region(
+        layout_rect=Rect(x=0, y=0, width=65, height=130),
+        target="明明才刚高潮过……唔",
+    )
+    r.style.vertical = True
+    r.style.autofit = True
+    _, info = render_text(r.model_dump())
+    assert info["font_size"] >= 22, info
+    assert not info["overflow"]
+
+
+def test_horizontal_baseline_and_english_word_wrapping():
+    # 1) Comma stays near bottom baseline rather than floating to the top edge
+    r_comma = Region(
+        layout_rect=Rect(x=0, y=0, width=160, height=48),
+        target="话，",
+    )
+    r_comma.style.vertical = False
+    r_comma.style.autofit = False
+    r_comma.style.size = 24
+    r_comma.style.align = "left"
+    r_comma.style.padding = 0
+    tile, _ = render_text(r_comma.model_dump())
+    char_box = tile.crop((0, 0, 24, tile.height)).getbbox()
+    punct_box = tile.crop((24, 0, 60, tile.height)).getbbox()
+    assert char_box and punct_box
+    assert punct_box[1] > char_box[1] + (char_box[3] - char_box[1]) * 0.4
+
+    # 2) English word wraps cleanly as a whole word instead of splitting like "singin" / "g)"
+    for width in (630, 680):
+        r_eng = Region(
+            layout_rect=Rect(x=0, y=0, width=width, height=95),
+            target="「或许是在世界上找到了sing（sing/singing），正处于初期应对的状态中」虽说如此，",
+        )
+        r_eng.style.vertical = False
+        _, info = render_text(r_eng.model_dump())
+        assert "singing" in " ".join(info["lines"])
+        assert all("singin" not in ln or "singing" in ln for ln in info["lines"]), info["lines"]

@@ -1272,3 +1272,13 @@ def test_selecting_region_preserves_source_and_compare_views():
     assert editor.canvas.sceneRect().width() >= 1280
 
     dispose_editor(editor)
+
+
+def test_selecting_region_immediately_shows_actual_font_size():
+    editor = make_editor_for_actions()
+    editor.canvas.last_layout_info.clear()
+    rid = editor.page()["regions"][0]["id"]
+    editor.select_region(rid)
+    assert "实际字号" in editor.font_mode_hint.text()
+    assert "px" in editor.font_mode_hint.text()
+    dispose_editor(editor)

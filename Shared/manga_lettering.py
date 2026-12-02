@@ -13,12 +13,13 @@ from PIL import Image, ImageDraw, ImageFont
 def default_font():
     relative = Path("Backend/resources/manga/fonts/NotoSansCJKjp-Regular.otf")
     for path in (
+        Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/msyh.ttc",
+        Path("/System/Library/Fonts/PingFang.ttc"),
         Path(__file__).resolve().parents[1] / relative,
         Path(sys.executable).parent / "backend/_internal" / relative,
         Path(sys.executable).parent.parent
         / "Helpers/AiNieeBackend.app/Contents/Resources"
         / relative,
-        Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/msyh.ttc",
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
     ):
         if path.is_file():
@@ -123,7 +124,7 @@ def render_text(
     vertical = style["vertical"]
     font_missing = False
 
-    def arrange(size):
+    def arrange(size, use_kinsoku=True):
         nonlocal path, font_missing
         try:
             font = font_at(path, size)
@@ -145,13 +146,18 @@ def render_text(
                 for c, b in boxes.items()
             ]
         )
-        cell_h = max(
-            [size]
-            + [
-                (b[2] - b[0] if (vertical and style.get("auto_punctuation") and c in rotated_tokens) else b[3] - b[1])
-                for c, b in boxes.items()
-            ]
-        )
+        h_top = min((b[1] for b in boxes.values()), default=0)
+        h_bottom = max((b[3] for b in boxes.values()), default=size)
+        if vertical:
+            cell_h = max(
+                [size]
+                + [
+                    (b[2] - b[0] if (style.get("auto_punctuation") and c in rotated_tokens) else b[3] - b[1])
+                    for c, b in boxes.items()
+                ]
+            )
+        else:
+            cell_h = max(size, h_bottom - h_top)
         advances = {c: max(1, font.getlength(c) + spacing) for c in boxes}
         lines = []
         limit = max(1, int(available_h // max(1, cell_h + spacing)))
@@ -165,14 +171,33 @@ def render_text(
                 columns = [
                     paragraph[i : i + limit] for i in range(0, len(paragraph), limit)
                 ] or [[]]
-                lines.extend(apply_kinsoku(columns, True))
+                lines.extend(apply_kinsoku(columns, True) if use_kinsoku else columns)
             else:
                 line, length = "", 0
                 for char in paragraph:
                     advance = advances[char]
                     if line and length + advance + 2 * stroke > available_w:
-                        if (
-                            char in "。，、！？：；）】》」』…,.!?;:)]}"
+                        word_start = len(line)
+                        while word_start > 0 and line[word_start - 1].isascii() and (
+                            line[word_start - 1].isalnum() or line[word_start - 1] == "'"
+                        ):
+                            word_start -= 1
+                        is_punct = char in "。，、！？：；）】》」』…,.!?;:)]}"
+                        is_word_char = char.isascii() and (char.isalnum() or char == "'")
+                        if 0 < word_start < len(line) and (is_word_char or is_punct):
+                            carry_word = line[word_start:]
+                            if (
+                                sum(advances[c] for c in carry_word) + advance + 2 * stroke
+                                <= available_w
+                            ):
+                                lines.append(line[:word_start])
+                                line = carry_word
+                                length = sum(advances[c] for c in line)
+                            else:
+                                lines.append(line)
+                                line, length = "", 0
+                        elif (
+                            is_punct
                             and len(line) > 1
                             and advances[line[-1]] + advance + 2 * stroke <= available_w
                         ):
@@ -185,7 +210,7 @@ def render_text(
                     line += char
                     length += advance
                 lines.append(line)
-        if not vertical:
+        if not vertical and use_kinsoku:
             # 横向断行结束后统一过一遍禁则：放在循环里会每个段落
             # 都把已排好的行重扫一次，多段落时白付 O(n²)。
             lines = apply_kinsoku(lines, False)
@@ -201,28 +226,47 @@ def render_text(
             )
         else:
             pitch = max(cell_h, cell_h * style["line_spacing"])
-            tw = max(
-                [0]
-                + [
-                    sum(advances[c] for c in line) - spacing + 2 * stroke
-                    for line in lines
-                ]
-            )
+            if spacing == 0:
+                tw = max(
+                    [0]
+                    + [
+                        font.getlength(line) + 2 * stroke
+                        for line in lines
+                    ]
+                )
+            else:
+                tw = max(
+                    [0]
+                    + [
+                        sum(advances[c] for c in line) - spacing + 2 * stroke
+                        for line in lines
+                    ]
+                )
             th = cell_h + max(0, len(lines) - 1) * pitch
-        return font, boxes, advances, cell_w, cell_h, pitch, lines, tw, th
+        return font, boxes, advances, cell_w, cell_h, h_top, pitch, lines, tw, th
 
     size = style["size"]
     if style["autofit"]:
-        low, high, best = 1, 512, 1
+        # 避头尾禁则会导致部分字号不单调（某个字号恰好把标点挤到行尾溢出，
+        # 更大一点的字号反而避开标点而刚好放得下）。先关闭禁则二分出上界，
+        # 再在启用禁则下从上界向下取第一个真正不溢出的最大字号。
+        low, high, mono_best = 1, 512, 1
         while low <= high:
             candidate = (low + high) // 2
-            *_, tw, th = arrange(candidate)
+            *_, tw, th = arrange(candidate, use_kinsoku=False)
             if tw <= available_w and th <= available_h:
-                best, low = candidate, candidate + 1
+                mono_best, low = candidate, candidate + 1
             else:
                 high = candidate - 1
+        upper = min(512, mono_best + max(4, mono_best // 6))
+        best = 1
+        for candidate in range(upper, 0, -1):
+            *_, tw, th = arrange(candidate, use_kinsoku=True)
+            if tw <= available_w and th <= available_h:
+                best = candidate
+                break
         size = best
-    font, boxes, advances, cw, ch, pitch, lines, tw, th = arrange(size)
+    font, boxes, advances, cw, ch, h_top, pitch, lines, tw, th = arrange(size)
     overflow = tw > available_w or th > available_h
     # Extreme tiny frames still contain all text; warn that it is too small.
     logical_w = max(available_w, math.ceil(tw)) if style["autofit"] else available_w
@@ -278,9 +322,12 @@ def render_text(
                         **common,
                     )
         else:
-            length = (
-                sum(advances[c] for c in line) - spacing + 2 * stroke if line else 0
-            )
+            if spacing == 0:
+                length = font.getlength(line) + 2 * stroke if line else 0
+            else:
+                length = (
+                    sum(advances[c] for c in line) - spacing + 2 * stroke if line else 0
+                )
             x = (
                 0
                 if style["align"] == "left"
@@ -288,14 +335,14 @@ def render_text(
                 if style["align"] == "center"
                 else logical_w - length
             )
-            for char in line:
-                box = boxes[char]
-                draw.text(
-                    (x + stroke, (logical_h - th) / 2 + column * pitch - box[1]),
-                    char,
-                    **common,
-                )
-                x += advances[char]
+            line_y = (logical_h - th) / 2 + column * pitch - h_top
+            if spacing == 0:
+                if line:
+                    draw.text((x + stroke, line_y), line, **common)
+            else:
+                for char in line:
+                    draw.text((x + stroke, line_y), char, **common)
+                    x += advances[char]
     if style["autofit"] and overflow:
         content.thumbnail((available_w, available_h), Image.Resampling.LANCZOS)
     if rect.get("rotation"):

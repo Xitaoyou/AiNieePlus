@@ -3094,12 +3094,28 @@ class MangaPage(QWidget):
             self.font_mode_hint.setText("选择文字框后显示实际字号")
             return
         mode = "自动适配" if region["style"]["autofit"] else "固定字号"
-        hint = f"{mode}"
-        info = self.canvas.last_layout_info.get(region["id"]) if hasattr(
-            self.canvas, "last_layout_info"
-        ) else None
-        if info:
-            hint += f"：实际字号 {info['font_size']} px"
+        if not (region.get("target") or "").strip():
+            self.font_mode_hint.setText(f"{mode} · 翻译后显示实际字号")
+            return
+        info = (
+            self.canvas.last_layout_info.get(region["id"])
+            if hasattr(self.canvas, "last_layout_info")
+            else None
+        )
+        if not info:
+            from Shared.manga_lettering import render_text
+
+            _, info = render_text(
+                region,
+                punctuation_rules=(self.document or {}).get("settings", {}).get(
+                    "punctuation_rules"
+                ),
+            )
+            if hasattr(self.canvas, "last_layout_info"):
+                self.canvas.last_layout_info[region["id"]] = info
+        hint = f"{mode}：实际字号 {info['font_size']} px"
+        if info.get("below_minimum"):
+            hint += " · 建议扩大文字框"
         self.font_mode_hint.setText(hint)
 
     def show_layout_size(self, region_id, info):
@@ -4394,6 +4410,7 @@ class MangaPage(QWidget):
         self.fixed_size_button.blockSignals(False)
         self.size.setEnabled(not s["autofit"])
         self.loading_form = False
+        self.refresh_font_mode_hint()
 
     def draw_canvas(self):
         if self.image_data and self.page():
@@ -4435,12 +4452,13 @@ class MangaPage(QWidget):
                     image = Image.open(BytesIO(data)).convert("RGBA")
                     for r in self.page()["regions"]:
                         if r.get("target"):
-                            tile, _ = render_text(
+                            tile, info = render_text(
                                 r,
                                 punctuation_rules=self.document["settings"].get(
                                     "punctuation_rules"
                                 ),
                             )
+                            self.canvas.last_layout_info[r["id"]] = info
                             image.alpha_composite(
                                 tile,
                                 (
@@ -4831,7 +4849,10 @@ class MangaPage(QWidget):
                 elif key == "vertical":
                     self.region()["orientation_locked"] = True
 
+            if hasattr(self.canvas, "last_layout_info"):
+                self.canvas.last_layout_info.pop(self.region()["id"], None)
             self.edit("修改排版", action)
+            self.refresh_font_mode_hint()
 
     def geometry_changed(self, identifier, key, rect):
         if not any(
@@ -4839,7 +4860,10 @@ class MangaPage(QWidget):
         ):
             return
         self.selected = identifier
+        if hasattr(self.canvas, "last_layout_info"):
+            self.canvas.last_layout_info.pop(identifier, None)
         self.edit("调整区域", lambda: self.region().__setitem__(key, rect))
+        self.refresh_font_mode_hint()
 
     def rotate(self, value):
         if self.region():
